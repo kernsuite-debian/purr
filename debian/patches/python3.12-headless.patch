@@ -1,0 +1,200 @@
+Description: Make Purr's non-GUI parts work on Python 3.12
+ Purr.Pipe and the log renderer failed to import on Python 3.12:
+ past.builtins (python3-future 0.18) imports imp, which Python 3.12
+ removed, and the plugin loader used imp directly. Replace past's cmp
+ with a local definition, future/six.moves with urllib.parse, and the
+ imp-based plugin loader with importlib. The purr GUI still needs PyQt4,
+ which Ubuntu 24.04 does not provide, so print a clear message instead
+ of a traceback when it is missing, and let the log index be written
+ without PyQt4 (only the logo icons are skipped).
+ .
+ Also fix Purr.Pipe writes, broken since the Python 3 port: the module's
+ own open(dirname) function shadowed the builtin open() in Pipe methods.
+Author: KERN packaging <packaging@kernsuite.info>
+Forwarded: not-needed
+Last-Update: 2026-12-01
+---
+--- a/Purr/Plugins/__init__.py
++++ b/Purr/Plugins/__init__.py
+@@ -1,6 +1,6 @@
+ # -*- coding: utf-8 -*-
+ import fnmatch
+-import imp
++import importlib.util
+ import os
+ import os.path
+ import sys
+@@ -25,24 +25,13 @@ def loadPlugins(paths):
+     for fullpath in modfiles:
+         modfile = os.path.basename(fullpath)
+         modname, ext = os.path.splitext(modfile)
+-        # try to find the module via the imp mechanism
++        # import the plugin file directly (imp was removed in Python 3.12)
++        pathname = fullpath
+         try:
+-            fp, pathname, desc = imp.find_module(modname, paths)
+-        except:
+-            err = sys.exc_info()[1]
+-            dprintf(1, "Error finding module for plugin %s: %s\n", fullpath, err)
+-            bad_plugins[modname] = err
+-            continue
+-        # try to import the module
+-        #   setattr(modname,"plugin_mtime",os.path.getmtime(pathname))
+-        try:
+-            try:
+-                imp.acquire_lock()
+-                module = imp.load_module('Purr.Plugins.%s' % modname, fp, pathname, desc)
+-            finally:
+-                imp.release_lock()
+-                if fp:
+-                    fp.close()
++            spec = importlib.util.spec_from_file_location('Purr.Plugins.%s' % modname, pathname)
++            module = importlib.util.module_from_spec(spec)
++            sys.modules[spec.name] = module
++            spec.loader.exec_module(module)
+         except:
+             err = sys.exc_info()[1]
+             dprintf(0, "Error importing module %s: %s\n", pathname, err)
+--- a/Purr/Purrer.py
++++ b/Purr/Purrer.py
+@@ -17,7 +17,7 @@ import os.path
+ import re
+ import time
+ import traceback
+-from past.builtins import cmp
++cmp = lambda a, b: (a > b) - (a < b)  # was past.builtins.cmp
+ 
+ import Kittens.utils
+ from PyQt4.Qt import QObject, SIGNAL
+@@ -429,13 +429,7 @@ class Purrer(QObject):
+                 else:
+                     dprint(2, fname, "is not a valid Purr entry")
+             # sort log entires by timestamp
+-            import six
+-            if six.PY2:
+-                entries.sort(lambda a, b: cmp(a.timestamp, b.timestamp))
+-            else:
+-                from past.builtins import cmp
+-                from functools import cmp_to_key
+-                entries.sort(key = cmp_to_key(lambda a, b: cmp(a.timestamp, b.timestamp)))
++            entries.sort(key=lambda e: e.timestamp)
+             self.setLogEntries(entries, save=False)
+             # update own timestamp
+             if entries:
+@@ -816,10 +810,4 @@ class Purrer(QObject):
+                     policy = "copy"
+                 dps.append(Purr.DataProduct(filename=filename, sourcepath=sourcepath,
+                                             policy=policy, comment=comment, quiet=quiet))
+-        import six
+-        from past.builtins import cmp
+-        from functools import cmp_to_key
+-        if six.PY3:
+-            return sorted(dps, key=cmp_to_key(lambda a, b: cmp(a.filename, b.filename)))
+-        else:
+-            return sorted(dps, lambda a, b: cmp(a.filename, b.filename))
++        return sorted(dps, key=lambda dp: dp.filename)
+--- a/Purr/Render.py
++++ b/Purr/Render.py
+@@ -4,7 +4,7 @@ import os
+ import os.path
+ import time
+ import traceback
+-from past.builtins import cmp
++cmp = lambda a, b: (a > b) - (a < b)  # was past.builtins.cmp
+ 
+ import Kittens.config
+ import Kittens.utils
+@@ -15,10 +15,7 @@ _verbosity = Kittens.utils.verbosity(nam
+ dprint = _verbosity.dprint
+ dprintf = _verbosity.dprintf
+ 
+-from future.standard_library import hooks
+-
+-with hooks():
+-    from six.moves.urllib.parse import quote as quote_url
++from urllib.parse import quote as quote_url
+ 
+ 
+ def renderDefault(dp, relpath):
+--- a/Purr/purr.py
++++ b/Purr/purr.py
+@@ -4,8 +4,12 @@
+ # loading file into karma:
+ #   ksend -add_connection unix 9975 multi_array kvis -load ARRAY:FILE0 img4096.fits
+ # ls /tmp/.KARMA-connections for port number
+-from PyQt4.Qt import QApplication
+ import sys
++try:
++    from PyQt4.Qt import QApplication
++except ImportError:
++    sys.exit("The Purr GUI needs PyQt4, which this system does not provide.\n"
++             "Purr.Pipe and log rendering still work from Python.")
+ 
+ 
+ def trace_lines(frame, event, arg):
+--- a/Purr/RenderIndex.py
++++ b/Purr/RenderIndex.py
+@@ -5,9 +5,9 @@ import traceback
+ 
+ try:
+     from PyQt4.Qt import *
+-except ImportError as e:
+-    print("Failed to load Qt4. Purr is not available")
+-    raise e
++except ImportError:
++    # no PyQt4 (Ubuntu 24.04+): index pages are still written, without logo icons
++    QSize = None
+ 
+ import Purr
+ import Purr.Render
+@@ -22,7 +22,7 @@ PURR_ICONS = {16: "purr16.png", 24: "pur
+ def initIndexDir(logdir):
+     for sz, filename in list(PURR_ICONS.items()):
+         path = os.path.join(logdir, filename)
+-        if not os.path.exists(path):
++        if QSize is not None and not os.path.exists(path):
+             Purr.pixmaps.purr_logo.pm().scaled(QSize(sz, sz), Qt.KeepAspectRatioByExpanding,
+                                                Qt.SmoothTransformation).save(path)
+ 
+--- a/Purr/__init__.py
++++ b/Purr/__init__.py
+@@ -28,7 +28,10 @@ ConfigFile = Kittens.config.DualConfigPa
+ Config = Kittens.config.SectionParser(ConfigFile, "Purr")
+ 
+ from .LogEntry import DataProduct, LogEntry
+-from .Purrer import Purrer
++try:
++    from .Purrer import Purrer
++except ImportError:
++    Purrer = None  # GUI-only (needs PyQt4); Purr.Pipe and rendering work without it
+ from . import Parsers
+ 
+ 
+--- a/Purr/Pipe.py
++++ b/Purr/Pipe.py
+@@ -1,6 +1,7 @@
+ """Purr.Pipe is a very lightweight module for writing to Purr pipes.
+ It is meant to be used within TDL scripts and such."""
+ 
++import builtins
+ import os.path
+ import traceback
+ 
+@@ -24,7 +25,7 @@ class Pipe(object):
+     def _write(self, what):
+         """writes something to the Purr pipe"""
+         try:
+-            open(self.pipefile, "a").write(what)
++            builtins.open(self.pipefile, "a").write(what)
+         except:
+             print(("Error writing to %s:" % self.pipefile))
+             traceback.print_exc()
+@@ -75,7 +76,7 @@ class Pipe(object):
+             return []
+         # now read everything
+         try:
+-            lines = open(self.pipefile_read).readlines()
++            lines = builtins.open(self.pipefile_read).readlines()
+         except:
+             print(("Error reading %s:" % self.pipefile_read))
+             traceback.print_exc()

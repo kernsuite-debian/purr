@@ -15,7 +15,8 @@ X-Python3-Version: >=3.12
 
 Package: python3-purr
 Architecture: any
-Depends: ${python3:Depends}, ${misc:Depends}, python3-astro-kittens
+Depends: ${python3:Depends}, ${misc:Depends}, python3-astro-kittens,
+         python3-astropy, python3-numpy, python3-pil, python3-scipy, python3-six
 Description: Data reduction logging tool, Useful for remembering reductions
 
 Package: purr
